@@ -1,0 +1,133 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: reddit_research_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  hasura:
+    image: hasura/graphql-engine:v2.44.0
+    container_name: reddit_research_hasura
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HASURA_GRAPHQL_DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      HASURA_GRAPHQL_ENABLE_CONSOLE: "true"
+      HASURA_GRAPHQL_DEV_MODE: "true"
+      HASURA_GRAPHQL_ADMIN_SECRET: ${HASURA_GRAPHQL_ADMIN_SECRET}
+      HASURA_GRAPHQL_ENABLED_LOG_TYPES: startup,http-log,webhook-log,websocket-log,query-log
+    ports:
+      - "8080:8080"
+
+  hasura-init:
+    image: curlimages/curl:8.12.1
+    container_name: reddit_research_hasura_init
+    depends_on:
+      - hasura
+    environment:
+      HASURA_GRAPHQL_ADMIN_SECRET: ${HASURA_GRAPHQL_ADMIN_SECRET}
+    command:
+      - sh
+      - -ec
+      - |
+        until curl -fsS http://hasura:8080/healthz > /dev/null; do
+          echo 'waiting for hasura...'
+          sleep 2
+        done
+        for table in subreddit_posts post_comments scan_runs \
+                     topic_analysis_runs topic_post_labels topic_daily_rollups \
+                     topic_overview topic_examples topic_subcluster_rollups \
+                     topic_weekly_rollups topic_signal_rollups topic_priority_scores \
+                     managed_subreddits pipeline_jobs keyword_topic_weekly; do
+          payload=$$(printf '{"type":"pg_track_table","args":{"source":"default","table":{"schema":"public","name":"%s"}}}' "$$table")
+          curl -fsS -X POST http://hasura:8080/v1/metadata \
+            -H "Content-Type: application/json" \
+            -H "x-hasura-admin-secret: $$HASURA_GRAPHQL_ADMIN_SECRET" \
+            -d "$$payload" || true
+        done
+        echo 'hasura metadata init done'
+    restart: "no"
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: reddit_research_dashboard
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      HASURA_URL: http://hasura:8080/v1/graphql
+      HASURA_ADMIN_SECRET: ${HASURA_GRAPHQL_ADMIN_SECRET}
+    depends_on:
+      - hasura
+
+  runner:
+    build:
+      context: ./collector
+      dockerfile: Dockerfile
+    container_name: reddit_research_runner
+    restart: unless-stopped
+    command: ["python", "-m", "app.runner"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB}
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      SUBREDDIT: ${SUBREDDIT}
+      MAX_POSTS: ${MAX_POSTS}
+      MAX_PAGES: ${MAX_PAGES}
+      USER_AGENT: ${USER_AGENT}
+      REQUEST_DELAY_SECONDS: ${REQUEST_DELAY_SECONDS}
+      ANONYMIZE_AUTHORS: ${ANONYMIZE_AUTHORS}
+      AUTHOR_HASH_SALT: ${AUTHOR_HASH_SALT}
+
+  collector:
+    build:
+      context: ./collector
+      dockerfile: Dockerfile
+    container_name: reddit_research_collector
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB}
+      DB_USER: ${POSTGRES_USER}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      SUBREDDIT: ${SUBREDDIT}
+      POSTS_LIMIT: ${POSTS_LIMIT}
+      MAX_POSTS: ${MAX_POSTS}
+      MAX_PAGES: ${MAX_PAGES}
+      START_DATE: ${START_DATE}
+      END_DATE: ${END_DATE}
+      USER_AGENT: ${USER_AGENT}
+      REQUEST_DELAY_SECONDS: ${REQUEST_DELAY_SECONDS}
+      ANONYMIZE_AUTHORS: ${ANONYMIZE_AUTHORS}
+      AUTHOR_HASH_SALT: ${AUTHOR_HASH_SALT}
+    command: ["python", "-m", "app.main"]
+    profiles:
+      - collector
+
+volumes:
+  postgres_data:
